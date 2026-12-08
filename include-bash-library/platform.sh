@@ -42,12 +42,5 @@ checkForBinary() {
 }
 
 
-handlePlatform() {
-  local missing_binaries=("$@")
-  echo "$platform"
-  case "os" in
-    linux) handleMissingBinary $"{missing_binaries[@]}";;
-    macos)  handleMissingBinary $"{missing_binaries[@]}";;
-    windows)  handleMissingBinary $"{missing_binaries[@]}";;
-  esac
-}
+
+

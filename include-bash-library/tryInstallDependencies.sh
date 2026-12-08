@@ -5,7 +5,25 @@ downloadLibTorch() {
   wget https://download.pytorch.org/libtorch/nightly/cpu/libtorch-cxx11-abi-shared-with-deps-latest.zip -O libtorch.zip
   unzip libtorch.zip -d "$BINARY_PATH"
   rm libtorch.zip
+}
 
+handleHardLinkedInstall() {
+  local binary="${1:-}"
+  case $binary in
+    libtorch) downloadLibTorch ;;
+    *) consoleLog -S "ERROR" "Does not support $binary hardLinked binary"
+  esac
+}
+
+
+handlePlatformInstall() {
+  local missing_binaries=("$@")
+  echo "$platform"
+  case "os" in
+    linux) handleMissingBinaryLinux $"{missing_binaries[@]}";;
+    macos)  handleMissingBinaryMacOs $"{missing_binaries[@]}";;
+    windows)  handleMissingBinaryWindows $"{missing_binaries[@]}";;
+  esac
 }
 
 handleMissingBinaryLinux() {
@@ -42,6 +60,11 @@ handleMissingBinaryWindows() {
 
 consoleLog -S "INFO" "Targeting platform ${platform}"
 
+
+
+
+
+#tryInstalls aren't located in the
 tryInstall() {
   (cd "BASE_PATH/rust" && cargo build --release)
   local rustBuildStatus=$?

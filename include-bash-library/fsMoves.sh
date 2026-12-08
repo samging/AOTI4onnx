@@ -16,3 +16,10 @@ dirExist() {
     mkdir $binPath
   fi
 }
+
+makeDirIfNot() {
+  local dirPath=$1
+  if [[ ! -d "$dirPath" ]]; then
+      mkdir -p "$dirPath"
+  fi
+}

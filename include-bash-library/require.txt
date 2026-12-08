@@ -1,3 +1,4 @@
 installer<package>==1.4
-installer<toml-lib>==34.23
+hardLinked<toml-lib>==34.23
+script<something.sh>
 (curl)<package>==13.43
