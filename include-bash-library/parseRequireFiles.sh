@@ -24,7 +24,7 @@ parseSetupScript(){
         operator="${BASH_REMATCH[3]}"
 
         version="${BASH_REMATCH[4]}"
-        ##can pipe it and install using the tryInstallDependencies :D 
+        ##can pipe it and install using the tryInstallDependencies :D
         echo "$specifier $package $version"
       fi
   done
