@@ -1,0 +1,3 @@
+installer<package>==1.4
+installer<toml-lib>==34.23
+(curl)<package>==13.43
