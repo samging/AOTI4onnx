@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+BASE=$(cd $(dirname "${BASH_SOURCE[0]}") && pwd)
+source "$BASE/config.sh"
+
 downloadLibTorch() {
   wget https://download.pytorch.org/libtorch/nightly/cpu/libtorch-cxx11-abi-shared-with-deps-latest.zip -O libtorch.zip
   unzip libtorch.zip -d "$BINARY_PATH"
@@ -18,18 +21,19 @@ handleHardLinkedInstall() {
 
 handlePlatformInstall() {
   local missing_binaries=("$@")
-  echo "$platform"
-  case "os" in
-    linux) handleMissingBinaryLinux $"{missing_binaries[@]}";;
-    macos)  handleMissingBinaryMacOs $"{missing_binaries[@]}";;
-    windows)  handleMissingBinaryWindows $"{missing_binaries[@]}";;
-  esac
+
+    case "$os" in
+          linux) handleMissingBinaryLinux "${missing_binaries[@]}" ;;
+          macos)  handleMissingBinaryMacOs "${missing_binaries[@]}" ;;
+          windows)  handleMissingBinaryWindows "${missing_binaries[@]}" ;;
+        esac
+
 }
 
 handleMissingBinaryLinux() {
   local missing_binaries=("$@")
 
-  for bin in $"{missing_binaries[@]}"; do
+  for bin in "${missing_binaries[@]}"; do
     case bin in
       libtorch ) downloadLibTorch ; consoleLog -S "INFO" "Resolving missing $bin" ;;
       *) consoleLog -S "ERROR" "Couldn't resolve download for $bin"
@@ -39,29 +43,35 @@ handleMissingBinaryLinux() {
 
 handleMissingBinaryMacOs() {
   local missing_binaries=("$@")
-  for bin in $"{missing_binaries[@]}"; do
-    case bin in
-      libtorch ) downloadLibTorch ; consoleLog -S "INFO" "Resolving missing $bin" ;;
-      *) brew install $bin ;;
-    esac
+
+  for entry in "${missing_binaries[@]}"; do
+    IFS=' - ' read -r bin version <<< "$entry"
+    echo "$bin | ${version:-} [VERSION]"
   done
+
+  echo "??? $missing_binaries"
+    case "$bin" in
+      libtorch ) downloadLibTorch ; consoleLog -S "INFO" "Resolving missing $bin" ;;
+      *) if [[ ! -n $version ]]; then
+          consoleLog -S "INFO" "Installing $bin from Brew WITHOUT -V"
+          brew install --cask $bin
+        else
+           consoleLog -S "INFO" "Installing $bin from Brew WITH -V"
+            arch -arm64 brew install "$bin@$version"
+        fi  ;;
+    esac
 }
 
 handleMissingBinaryWindows() {
   local missing_binaries=("$@")
 
-  for bin in $"{missing_binaries[@]}"; do
+  for bin in "${missing_binaries[@]}"; do
     case bin in
       libtorch ) downloadLibTorch ; consoleLog -S "INFO" "Resolving missing $bin" ;;
       *) consoleLog -S "ERROR" "Couldn't resolve download for $bin"
     esac
   done
 }
-
-consoleLog -S "INFO" "Targeting platform ${platform}"
-
-
-
 
 
 #tryInstalls aren't located in the
