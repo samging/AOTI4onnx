@@ -4,7 +4,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-: "${LIBTORCH:?set LIBTORCH to the libtorch root (contains lib/ and include/)}"
+: "${LIBTORCH:?set LIBTORCH variable wasn\'t set, set it and re run}"
 
 case "$(uname -s)" in
     Darwin) os=macos; lib=libaoti_ffi.dylib ;;
