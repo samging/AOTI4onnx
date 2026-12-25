@@ -1,0 +1,9 @@
+# ONNX -> torch.export converter. torch is pinned to the version pt2Topte's executorch is built for,
+# so the ExportedProgram written here loads there.
+torch==2.11.0
+numpy
+onnx
+onnx2pytorch==0.6.0
+onnxslim
+# tests only: parity checks against ONNX Runtime
+onnxruntime

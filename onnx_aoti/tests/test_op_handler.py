@@ -24,7 +24,7 @@ ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 ARTIFACTS.mkdir(exist_ok=True)
 
 
-def make_model(nodes, inputs, outputs, initializers=(), domains=None):
+def make_model(nodes, inputs, outputs, initializers=(), domains=None, opset=21):
     graph = oh.make_graph(
         nodes,
         "g",
@@ -32,7 +32,7 @@ def make_model(nodes, inputs, outputs, initializers=(), domains=None):
         [onnx.ValueInfoProto(name=o) for o in outputs],
         initializer=list(initializers),
     )
-    opsets = [oh.make_opsetid("", 21)] + [oh.make_opsetid(d, 1) for d in (domains or [])]
+    opsets = [oh.make_opsetid("", opset)] + [oh.make_opsetid(d, 1) for d in (domains or [])]
     model = oh.make_model(graph, opset_imports=opsets)
     model.ir_version = 10
     return onnx.shape_inference.infer_shapes(model)
@@ -92,6 +92,97 @@ def test_registered_converter_is_used():
     print("[ok] registered converter is used")
 
 
+def test_constant_gather_exports():
+    # A ViT's CLS token is a Gather with a constant scalar index: traced as data, it stopped torch.export
+    for indices, axis in ((0, 1), (-1, 2), ([2, 0], 1), ([[0, -1]], 2)):
+        model = make_model(
+            [oh.make_node("Gather", ["x", "i"], ["y"], name="gather", axis=axis)],
+            inputs=[("x", [1, 4, 6])],
+            outputs=["y"],
+            initializers=[nh.from_array(np.array(indices, np.int64), "i")],
+        )
+        x = torch.randn(1, 4, 6)
+        exported = torch.export.export(convert_checked(model).eval(), (x,))
+        want = ort.InferenceSession(model.SerializeToString()).run(None, {"x": x.numpy()})[0]
+        got = exported.module()(x).numpy()
+        assert got.shape == want.shape and np.array_equal(got, want), (indices, axis, got.shape, want.shape)
+    print("[ok] a Gather with constant indices exports")
+
+
+def check_exports(model, *inputs):
+    """The converted model exports, and gives what ONNX Runtime gives."""
+    exported = torch.export.export(convert_checked(model).eval(), tuple(torch.from_numpy(x) for x in inputs))
+    names = [i.name for i in model.graph.input]
+    want = ort.InferenceSession(model.SerializeToString()).run(None, dict(zip(names, inputs)))
+    got = exported.module()(*(torch.from_numpy(x) for x in inputs))
+    got = [got] if isinstance(got, torch.Tensor) else list(got)
+    assert len(got) == len(want)
+    for a, b in zip(got, want):
+        assert a.shape == b.shape and np.allclose(a.detach().numpy(), b, atol=1e-5), (a.shape, b.shape)
+
+
+def test_pad_with_attributes():
+    # Before opset 11, pads and value are attributes
+    for mode, value in (("constant", 0.0), ("constant", 2.5), ("reflect", 0.0), ("edge", 0.0)):
+        node = oh.make_node("Pad", ["x"], ["y"], name="pad", mode=mode, pads=[0, 0, 0, 1, 0, 0, 1, 2], value=value)
+        model = make_model([node], inputs=[("x", [1, 2, 5, 5])], outputs=["y"], initializers=[], opset=9)
+        check_exports(model, np.random.rand(1, 2, 5, 5).astype(np.float32))
+    # -inf before a MaxPool, as TensorFlow's "same" padding comes: no infinity is left in the program
+    nodes = [
+        oh.make_node("Pad", ["x"], ["p"], name="pad", pads=[0, 0, 0, 0, 0, 0, 1, 1], value=float("-inf")),
+        oh.make_node("MaxPool", ["p"], ["y"], name="pool", kernel_shape=[2, 2], strides=[2, 2]),
+    ]
+    model = make_model(nodes, inputs=[("x", [1, 2, 5, 5])], outputs=["y"], opset=9)
+    x = -np.random.rand(1, 2, 5, 5).astype(np.float32)
+    check_exports(model, x)
+    exported = torch.export.export(convert_checked(model).eval(), (torch.from_numpy(x),))
+    assert "inf" not in str(exported.graph)
+    print("[ok] a Pad of opset 9 exports")
+
+
+def test_resize_nearest_by_any_scale():
+    x = np.random.rand(1, 2, 7, 10).astype(np.float32)
+    for scale in (0.25, 0.5, 1.5, 0.7):
+        for coord in ("asymmetric", "half_pixel", "pytorch_half_pixel"):
+            for rounding in ("floor", "ceil", "round_prefer_floor", "round_prefer_ceil"):
+                node = oh.make_node("Resize", ["x", "", "s"], ["y"], name="resize", mode="nearest", coordinate_transformation_mode=coord, nearest_mode=rounding)
+                scales = nh.from_array(np.array([1, 1, scale, scale], np.float32), "s")
+                check_exports(make_model([node], inputs=[("x", [1, 2, 7, 10])], outputs=["y"], initializers=[scales], opset=13), x)
+    print("[ok] a nearest Resize by any scale exports")
+
+
+def test_matmul_with_constants():
+    # onnx2pytorch reads any constant operand as the 2-D weight of a Linear
+    r = lambda *shape: np.random.rand(*shape).astype(np.float32)
+    for x, w, left in (
+        ((1, 3, 4), r(4, 5), False),
+        ((1, 3, 4), r(4), False),
+        ((1, 2, 3, 4), r(1, 2, 4, 5), False),
+        ((1, 4, 3), r(5, 4), True),
+        ((1, 4, 4), r(4, 4), True),
+        ((1, 2, 4, 3), r(1, 2, 5, 4), True),
+    ):
+        node = oh.make_node("MatMul", ["w", "x"] if left else ["x", "w"], ["y"], name="matmul")
+        model = make_model([node], inputs=[("x", list(x))], outputs=["y"], initializers=[nh.from_array(w, "w")])
+        check_exports(model, r(*x))
+    print("[ok] a MatMul with a constant on either side exports")
+
+
+def test_split_and_tile_export():
+    # Their sizes, read as data, left the next Conv or Concat without a known shape
+    x = np.random.rand(1, 6, 2).astype(np.float32)
+    split = oh.make_node("Split", ["x", "s"], ["a", "b"], name="split", axis=1)
+    model = make_model([split], inputs=[("x", [1, 6, 2])], outputs=["a", "b"], initializers=[nh.from_array(np.array([2, 4], np.int64), "s")])
+    check_exports(model, x)
+    equal = oh.make_node("Split", ["x"], ["a", "b", "c"], name="split", axis=1)
+    model = make_model([equal], inputs=[("x", [1, 6, 2])], outputs=["a", "b", "c"], initializers=[], opset=13)
+    check_exports(model, x)
+    tile = oh.make_node("Tile", ["x", "t"], ["y"], name="tile")
+    model = make_model([tile], inputs=[("x", [1, 6, 2])], outputs=["y"], initializers=[nh.from_array(np.array([1, 1, 4], np.int64), "t")])
+    check_exports(model, x)
+    print("[ok] a Split and a Tile with constant sizes export")
+
+
 def test_data_dependent_warning():
     model = make_model(
         [oh.make_node("NonZero", ["x"], ["y"], name="nz")],
@@ -143,5 +234,10 @@ if __name__ == "__main__":
     test_unknown_ops_reported_together()
     test_custom_domain_rejected()
     test_registered_converter_is_used()
+    test_constant_gather_exports()
+    test_pad_with_attributes()
+    test_resize_nearest_by_any_scale()
+    test_matmul_with_constants()
+    test_split_and_tile_export()
     test_data_dependent_warning()
     test_aoti_end_to_end()

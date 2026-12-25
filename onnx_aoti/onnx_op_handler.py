@@ -76,6 +76,9 @@ class _Consts:
             return self._values[name]
         return None
 
+    def is_dynamic(self, name):
+        return name not in self._values and name not in self._tensors
+
 
 def _constant_node_value(node):
     for attr in node.attribute:
@@ -272,6 +275,72 @@ def _slice(node, c, opset):
     return fn
 
 
+def _gather(node, c, opset):
+    """A Gather whose indices are constant (the CLS token of a ViT: hidden[:, 0]).
+
+    onnx2pytorch indexes with the tensor, whose value torch.export takes for data and can't trace. Known here, a
+    scalar is a select and the rest an index_select. Indices that are inputs (token ids) are left to onnx2pytorch.
+    """
+    indices = _required(node, c, 1)
+    if indices is None or not c.is_dynamic(node.input[0]):
+        return None
+    indices = np.asarray(indices).astype(np.int64)
+    axis = _attr_int(node, "axis", 0)
+    if indices.ndim == 0:
+        return lambda x, *_: x.select(axis, int(indices))
+
+    def fn(x, *_):
+        dim = axis % x.dim()
+        size = x.shape[dim]
+        flat = torch.tensor([i % size for i in _ints(indices)], dtype=torch.int64)
+        return torch.index_select(x, dim, flat).reshape(*x.shape[:dim], *indices.shape, *x.shape[dim + 1:])
+
+    return fn
+
+
+def _matmul(node, c, opset):
+    """A MatMul with a constant that is no 2-D weight on the right.
+
+    onnx2pytorch makes an nn.Linear of any constant operand: a 1-D or 4-D one stops it, and one on the left is
+    multiplied from the wrong side. Only the constant it reads right is left to it, for the Linear XNNPACK runs fast.
+    """
+    if c.is_dynamic(node.input[0]) and c.is_dynamic(node.input[1]):
+        return None
+    right = c.get(node.input[1])
+    if c.is_dynamic(node.input[0]) and right is not None and right.ndim == 2:
+        return None
+    return lambda a, b, *_: torch.matmul(a, b)
+
+
+def _split(node, c, opset):
+    """A Split whose sizes are known: onnx2pytorch reads them from a tensor, which torch.export takes for data."""
+    sizes = _opt_const(node, c, 1, attr="split")
+    if sizes is None:
+        return None
+    axis = _attr_int(node, "axis", 0)
+    parts = len(node.output)
+    given = None if sizes is ABSENT else _ints(sizes)
+
+    def fn(x, *_):
+        if given is not None:
+            return torch.split(x, given, dim=axis)
+        # Equal parts, the last one smaller when they don't divide it
+        size = x.shape[axis]
+        chunk = -(-size // parts)
+        return torch.split(x, [min(chunk, size - chunk * i) for i in range(parts)], dim=axis)
+
+    return fn
+
+
+def _tile(node, c, opset):
+    """A Tile whose repeats are known, for the same reason as _split."""
+    repeats = _required(node, c, 1)
+    if repeats is None:
+        return None
+    times = _ints(repeats)
+    return lambda x, *_: x.repeat(times)
+
+
 def _expand(node, c, opset):
     shape = _required(node, c, 1)
     if shape is None:
@@ -285,17 +354,18 @@ def _expand(node, c, opset):
 
 
 def _pad(node, c, opset):
-    pads = _required(node, c, 1)
+    # Before opset 11 the pads and the value are attributes, not inputs
+    pads = _opt_const(node, c, 1, attr="pads")
     if pads is None:
         return None
+    if pads is ABSENT:
+        raise ValueError("Pad requires pads")
     if len(node.input) > 3 and node.input[3]:
         raise NotImplementedError("Pad with the axes input is not supported")
-    value = 0.0
-    if len(node.input) > 2 and node.input[2]:
-        constant = c.get(node.input[2])
-        if constant is None:
-            return None
-        value = float(np.asarray(constant).reshape(-1)[0])
+    constant = _opt_const(node, c, 2, attr="value")
+    if constant is None:
+        return None
+    value = 0.0 if constant is ABSENT else float(np.asarray(constant).reshape(-1)[0])
     mode = _attr_str(node, "mode", "constant")
     mode_map = {"constant": "constant", "reflect": "reflect", "edge": "replicate"}
     if mode not in mode_map:
@@ -305,10 +375,15 @@ def _pad(node, c, opset):
     pad_list = []
     for d in reversed(range(rank)):
         pad_list += [p[d], p[d + rank]]
+    # PyTorch reflects and repeats the last dimensions only, and refuses zeros given for the others
+    while mode != "constant" and len(pad_list) > 2 and pad_list[-2:] == [0, 0]:
+        del pad_list[-2:]
 
     def fn(x, *_):
         if mode == "constant":
-            return F.pad(x, pad_list, mode="constant", value=value)
+            # A MaxPool's padding is -inf, which ExecuTorch's XNNPACK can't write into a .pte: the least number is as good
+            fill = max(min(value, torch.finfo(x.dtype).max), torch.finfo(x.dtype).min) if x.is_floating_point() else value
+            return F.pad(x, pad_list, mode="constant", value=fill)
         return F.pad(x, pad_list, mode=mode_map[mode])
 
     return fn
@@ -326,6 +401,34 @@ def _constant_of_shape(node, c, opset):
 
     def fn(*_):
         return torch.full(dims, scalar, dtype=dtype)
+
+    return fn
+
+
+def _resize_nearest(factors, coord, rounding):
+    """Nearest by any scale, each output pixel taken from where ONNX says. PyTorch's own reads the scale off the two
+    sizes, which is another one when a size was rounded down (7 * 0.25 is 1, not a quarter of 7)."""
+    rounds = {
+        "floor": np.floor, "ceil": np.ceil,
+        "round_prefer_floor": lambda v: np.ceil(v - 0.5), "round_prefer_ceil": lambda v: np.floor(v + 0.5),
+    }
+    if rounding not in rounds:
+        raise NotImplementedError(f"Resize nearest_mode '{rounding}' is not supported")
+
+    def fn(x, *_):
+        for d, factor in enumerate(factors, start=2):
+            # In 32 bits, as ONNX Runtime counts: 10 * 0.7 is 7 there and 6.9999999 in 64
+            size, factor = int(x.shape[d]), np.float32(factor)
+            at = np.arange(int(np.floor(np.float32(size) * factor)), dtype=np.float32)
+            if factor == 1:
+                continue
+            if coord == "asymmetric":
+                at = at / factor
+            else:
+                half = np.float32(0.5)
+                at = (at + half) / factor - half if coord == "half_pixel" or len(at) > 1 else at * 0
+            x = torch.index_select(x, d, torch.from_numpy(np.clip(rounds[rounding](at), 0, size - 1).astype(np.int64)))
+        return x
 
     return fn
 
@@ -359,7 +462,7 @@ def _resize(node, c, opset):
 
     factors = tuple(float(s) for s in np.asarray(scales).reshape(-1)[2:])
     if mode == "nearest" and any(f < 1 or not f.is_integer() for f in factors):
-        raise NotImplementedError("Resize nearest is only exact for integer upscaling")
+        return _resize_nearest(factors, coord, _attr_str(node, "nearest_mode", "round_prefer_floor"))
 
     def fn(x, *_):
         mode_ = torch_mode if isinstance(torch_mode, str) else torch_mode[x.dim() - 2]
@@ -404,6 +507,10 @@ CUSTOM_CONVERTERS = {
     "TopK": _topk,
     "CumSum": _cumsum,
     "Slice": _slice,
+    "Gather": _gather,
+    "MatMul": _matmul,
+    "Split": _split,
+    "Tile": _tile,
     "Expand": _expand,
     "Pad": _pad,
     "ConstantOfShape": _constant_of_shape,
@@ -450,7 +557,7 @@ def _convert_node(node, consts, initializers, opset_version, batch_dim, enable_p
     if custom is not None:
         fn = custom(node, consts, opset_version)
         if fn is not None:
-            cls = _ConstMultiOp if len(node.output) > 1 else _ConstOp
+            cls = _ConstMultiOp if len(node.output) > 1 or node.op_type == "Split" else _ConstOp
             return [(node.output[0], f"{node.op_type}_{node.output[0]}", cls(fn))]
     graph = _single_node_graph(node, initializers)
     return list(_original_convert_operations(graph, opset_version, batch_dim, enable_pruning))
