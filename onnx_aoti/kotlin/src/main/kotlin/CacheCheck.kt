@@ -2,7 +2,7 @@ import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
 /**
@@ -29,7 +29,7 @@ fun main(args: Array<String>) {
     val captured = ByteArrayOutputStream()
     val originalErr = System.err
     System.setErr(PrintStream(captured, true))
-    val failures = AtomicInteger(0)
+    val failures = ConcurrentLinkedQueue<Exception>()
     val t0 = System.nanoTime()
     try {
         (1..4).map {
@@ -37,7 +37,7 @@ fun main(args: Array<String>) {
                 try {
                     lib.loadOnnx(onnx, shape, cacheDir = cache).close()
                 } catch (e: Exception) {
-                    failures.incrementAndGet()
+                    failures += e
                 }
             }
         }.forEach { it.join() }
@@ -46,7 +46,8 @@ fun main(args: Array<String>) {
     }
     val coldMs = (System.nanoTime() - t0) / 1_000_000
     val compiles = captured.toString().lines().count { "compiling" in it }
-    println("cold, 4 threads: $compiles compile(s), $failures failure(s), $coldMs ms")
+    println("cold, 4 threads: $compiles compile(s), ${failures.size} failure(s), $coldMs ms")
+    failures.forEach { println("  $it") }
 
     val t1 = System.nanoTime()
     lib.loadOnnx(onnx, shape, cacheDir = cache).close()

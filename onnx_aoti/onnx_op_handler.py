@@ -500,6 +500,107 @@ def _onehot(node, c, opset):
     return fn
 
 
+def _refuse(node, defaults):
+    """Stops at an attribute that is set to something this file has no answer for"""
+    for name, plain in defaults.items():
+        value = _attr(node, name)
+        if value is not None and value != plain:
+            raise NotImplementedError(f"{name}={value.decode() if isinstance(value, bytes) else value} is not converted")
+
+
+def _rms_norm(node, c, opset):
+    """SimplifiedLayerNormalization: ONNX Runtime's RMS norm, which its exports put in the default domain"""
+    axis, eps = _attr_int(node, "axis", -1), _attr(node, "epsilon")
+    eps = 1e-5 if eps is None else float(eps)
+    if len([o for o in node.output if o]) > 1:
+        raise NotImplementedError("its second output is not converted")
+    return lambda x, scale, *_: F.rms_norm(x, x.shape[axis:], scale, eps)
+
+
+def _skip_rms_norm(node, c, opset):
+    """SkipSimplifiedLayerNormalization: the RMS norm of a sum, which is given too (the fourth output)"""
+    eps = _attr(node, "epsilon")
+    eps = 1e-5 if eps is None else float(eps)
+    if any(node.output[1:3]):
+        raise NotImplementedError("its mean and deviation outputs are not converted")
+
+    def fn(x, skip, scale, bias=None, *_):
+        total = x + skip if bias is None else x + skip + bias
+        normed = F.rms_norm(total, total.shape[-1:], scale, eps)
+        return normed if len(node.output) == 1 else (normed, None, None, total)
+
+    return fn
+
+
+def _rotate(x, positions, cos, sin, interleaved):
+    """[x] (batch, heads, sequence, size) turned by its [positions] (batch, sequence); what is past the tables' size stays"""
+    size = 2 * cos.shape[-1]
+    x, rest = x[..., :size], x[..., size:]
+    cos, sin = F.embedding(positions, cos).unsqueeze(1), F.embedding(positions, sin).unsqueeze(1)
+    a, b = (x[..., 0::2], x[..., 1::2]) if interleaved else x.chunk(2, dim=-1)
+    a, b = a * cos - b * sin, b * cos + a * sin
+    turned = torch.stack((a, b), dim=-1).flatten(-2) if interleaved else torch.cat((a, b), dim=-1)
+    return turned if rest.shape[-1] == 0 else torch.cat((turned, rest), dim=-1)
+
+
+def _rotary_embedding(node, c, opset):
+    """com.microsoft's RotaryEmbedding: its inputs come in another order than the one ONNX took over from it"""
+    _refuse(node, {"scale": 1.0, "is_packed_batching": 0})
+    heads, interleaved = _attr_int(node, "num_heads", 0), _attr_int(node, "interleaved", 0)
+
+    def fn(x, positions, cos, sin, *_):
+        # Of three dimensions the heads are still side by side, as many as the tables' size says
+        split = x if x.dim() == 4 else x.unflatten(-1, (heads or -1, x.shape[-1] // heads if heads else 2 * cos.shape[-1])).transpose(1, 2)
+        if positions.dim() == 1:  # where the first of them is
+            positions = (positions + torch.arange(split.shape[2])).unsqueeze(0)
+        turned = _rotate(split, positions, cos, sin, interleaved)
+        return turned if x.dim() == 4 else turned.transpose(1, 2).flatten(2)
+
+    return fn
+
+
+def _group_query_attention(node, c, opset):
+    """com.microsoft's GroupQueryAttention: causal attention of [num_heads] queries over fewer keys and values, with a
+    cache in and out, its rotary embedding when it does that itself, and a window of the last positions.
+
+    seqlens_k isn't read: the padding it tells is on the right, where no token before it looks."""
+    _refuse(node, {"softcap": 0.0, "smooth_softmax": 0, "qk_output": 0, "causal": 1, "sliding_window_cache": 0, "kv_cache_bit_width": 0,
+                   "k_quant_type": b"NONE", "v_quant_type": b"NONE"})
+    if not all(node.input[1:3]):
+        raise NotImplementedError("queries, keys and values in one input are not converted")
+    if any(node.input[11:]):
+        raise NotImplementedError(f"its input {next(i for i, n in enumerate(node.input) if i > 10 and n)} is not converted")
+    heads, kept = _attr_int(node, "num_heads", 0), _attr_int(node, "kv_num_heads", 0)
+    rotary, interleaved = _attr_int(node, "do_rotary", 0), _attr_int(node, "rotary_interleaved", 0)
+    window, scale = _attr_int(node, "local_window_size", -1), _attr(node, "scale")
+    scale = float(scale) if scale else None  # 0 is its default too
+
+    def fn(q, k, v, past_k=None, past_v=None, lengths=None, total=None, cos=None, sin=None, positions=None, bias=None, *_):
+        q, k, v = (x.unflatten(2, (n, -1)).transpose(1, 2) for x, n in ((q, heads), (k, kept), (v, kept)))
+        before = 0 if past_k is None else past_k.shape[2]
+        size = q.shape[2]
+        if rotary:
+            if positions is None:
+                positions = torch.arange(before, before + size).unsqueeze(0)
+            q, k = _rotate(q, positions, cos, sin, interleaved), _rotate(k, positions, cos, sin, interleaved)
+        if before:
+            k, v = torch.cat((past_k, k), dim=2), torch.cat((past_v, v), dim=2)
+        every_k, every_v = (x if heads == kept else x.repeat_interleave(heads // kept, dim=1) for x in (k, v))
+        # A window as long as the text leaves nothing out
+        near = 0 < window < before + size
+        mask = None
+        if before or near or bias is not None:
+            row, column = torch.arange(before, before + size).unsqueeze(1), torch.arange(before + size).unsqueeze(0)
+            seen = (column <= row) & (column > row - window) if near else column <= row
+            mask = torch.where(seen, 0.0, torch.finfo(q.dtype).min).to(q.dtype)
+            mask = mask if bias is None else mask + bias
+        out = F.scaled_dot_product_attention(q, every_k, every_v, attn_mask=mask, is_causal=mask is None, scale=scale)
+        out = out.transpose(1, 2).flatten(2)
+        return out if len(node.output) == 1 else (out, k, v)[:len(node.output)]
+
+    return fn
+
+
 CUSTOM_CONVERTERS = {
     "Reshape": _reshape,
     "Unsqueeze": _unsqueeze,
@@ -516,8 +617,24 @@ CUSTOM_CONVERTERS = {
     "ConstantOfShape": _constant_of_shape,
     "Resize": _resize,
     "OneHot": _onehot,
+    "SimplifiedLayerNormalization": _rms_norm,
     **{op: _make_reduce(fn) for op, fn in _REDUCERS.items()},
 }
+
+
+# ONNX Runtime's own operators, which its optimizer and its model builder write: a name can mean another thing there
+CONTRIB_DOMAIN = "com.microsoft"
+CONTRIB_CONVERTERS = {
+    "GroupQueryAttention": _group_query_attention,
+    "RotaryEmbedding": _rotary_embedding,
+    "SimplifiedLayerNormalization": _rms_norm,
+    "SkipSimplifiedLayerNormalization": _skip_rms_norm,
+}
+
+
+def handles(domain: str, op_type: str) -> bool:
+    """Whether an operator of [domain] has a converter; those of ONNX itself are onnx2pytorch's to refuse"""
+    return domain in DEFAULT_DOMAINS or (domain == CONTRIB_DOMAIN and op_type in CONTRIB_CONVERTERS)
 
 
 def register_converter(op_type: str, converter: Callable) -> None:
@@ -553,7 +670,7 @@ def _single_node_graph(node, initializers):
 
 
 def _convert_node(node, consts, initializers, opset_version, batch_dim, enable_pruning):
-    custom = CUSTOM_CONVERTERS.get(node.op_type)
+    custom = (CONTRIB_CONVERTERS if node.domain == CONTRIB_DOMAIN else CUSTOM_CONVERTERS).get(node.op_type)
     if custom is not None:
         fn = custom(node, consts, opset_version)
         if fn is not None:
@@ -601,8 +718,8 @@ def preflight(onnx_model: onnx.ModelProto) -> list:
 
     for node in graph.node:
         name = node.name or node.output[0]
-        if node.domain not in DEFAULT_DOMAINS:
-            issues.append(Issue("error", name, node.op_type, f"custom domain '{node.domain}' has no converter"))
+        if not handles(node.domain, node.op_type):
+            issues.append(Issue("error", name, node.op_type, f"custom domain '{node.domain}' has no converter for it"))
         if node.op_type in DATA_DEPENDENT_OPS:
             issues.append(Issue("warning", name, node.op_type, DATA_DEPENDENT_OPS[node.op_type]))
         if node.op_type == "Compress" and node.input[1] not in initializer_names:

@@ -197,6 +197,94 @@ def test_data_dependent_warning():
     print("[ok] data-dependent op emits a warning")
 
 
+def _same_as_onnxruntime(nodes, feeds, outputs, initializers=(), tolerance=1e-5):
+    """The converted graph, exported, gives what ONNX Runtime gives"""
+    model = make_model(nodes, [(n, list(v.shape)) for n, v in feeds.items()], outputs, initializers, domains=["com.microsoft"])
+    for given, value in zip(model.graph.input, feeds.values()):
+        given.type.tensor_type.elem_type = oh.np_dtype_to_tensor_dtype(value.dtype)
+    for out in model.graph.output:
+        out.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
+    expected = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feeds)
+    given = tuple(torch.from_numpy(v) for v in feeds.values())
+    exported = torch.export.export(convert_checked(model), given)
+    got = exported.module()(*given)
+    for name, a, b in zip(outputs, got if isinstance(got, (tuple, list)) else [got], expected):
+        assert a.shape == b.shape, (name, a.shape, b.shape)
+        assert np.allclose(a.numpy(), b, atol=tolerance), (name, float(np.abs(a.numpy() - b).max()))
+
+
+def _tables(size, length=32):
+    angles = np.outer(np.arange(length), 1.0 / 10000 ** (np.arange(0, size, 2) / size))
+    return [nh.from_array(f(angles).astype(np.float32), n) for f, n in ((np.cos, "cos"), (np.sin, "sin"))]
+
+
+def test_rms_norms_of_onnxruntime():
+    rng = np.random.default_rng(1)
+    x, skip = (rng.standard_normal((2, 5, 16)).astype(np.float32) for _ in range(2))
+    scale = nh.from_array(rng.standard_normal(16).astype(np.float32), "scale")
+    _same_as_onnxruntime([oh.make_node("SimplifiedLayerNormalization", ["x", "scale"], ["y"], axis=-1, epsilon=1e-6, stash_type=1)], {"x": x}, ["y"], [scale])
+    _same_as_onnxruntime(
+        [oh.make_node("SkipSimplifiedLayerNormalization", ["x", "skip", "scale"], ["y", "", "", "sum"], domain="com.microsoft", epsilon=1e-6)],
+        {"x": x, "skip": skip}, ["y", "sum"], [scale])
+    print("[ok] ONNX Runtime's RMS norms match it")
+
+
+def test_rotary_embedding_of_onnxruntime():
+    rng = np.random.default_rng(2)
+    side, split = rng.standard_normal((2, 6, 32)).astype(np.float32), rng.standard_normal((2, 4, 6, 8)).astype(np.float32)
+    each, first = np.stack([np.arange(6), np.arange(3, 9)]), np.array([4])
+    for x in (side, split):
+        for positions in (each, first):
+            for interleaved in (0, 1):
+                _same_as_onnxruntime([oh.make_node("RotaryEmbedding", ["x", "at", "cos", "sin"], ["y"], domain="com.microsoft", interleaved=interleaved)],
+                                     {"x": x, "at": positions}, ["y"], _tables(8))
+    print("[ok] ONNX Runtime's RotaryEmbedding matches it")
+
+
+def test_group_query_attention_of_onnxruntime():
+    rng = np.random.default_rng(3)
+    size = 6
+
+    def check(past=0, bias=False, heads=4, kept=2, **attributes):
+        feeds = {"q": rng.standard_normal((1, size, heads * 16)).astype(np.float32)}
+        feeds.update({n: rng.standard_normal((1, size, kept * 16)).astype(np.float32) for n in ("k", "v")})
+        if past:
+            feeds.update({n: rng.standard_normal((1, kept, past, 16)).astype(np.float32) for n in ("pk", "pv")})
+        if bias:
+            feeds["bias"] = rng.standard_normal((1, 1, size, past + size)).astype(np.float32)
+        kept_size = [nh.from_array(np.array([past + size - 1], np.int32), "len"), nh.from_array(np.array(past + size, np.int32), "total")]
+        turned = attributes.get("do_rotary")
+        inputs = ["q", "k", "v", *(("pk", "pv") if past else ("", "")), "len", "total", *(("cos", "sin") if turned else ("", "")), "", "bias" if bias else ""]
+        _same_as_onnxruntime([oh.make_node("GroupQueryAttention", inputs, ["y", "nk", "nv"], domain="com.microsoft", num_heads=heads, kv_num_heads=kept, **attributes)],
+                             feeds, ["y", "nk", "nv"], kept_size + (_tables(16) if turned else []))
+
+    check()
+    check(kept=4, scale=0.125)
+    check(kept=1, do_rotary=1)
+    check(do_rotary=1, rotary_interleaved=1)
+    check(local_window_size=3)
+    check(local_window_size=64)
+    check(bias=True, local_window_size=2, do_rotary=1)
+    check(past=4)
+    check(past=4, bias=True, local_window_size=5, do_rotary=1)
+    print("[ok] ONNX Runtime's GroupQueryAttention matches it")
+
+
+def test_group_query_attention_refuses_what_it_does_not_do():
+    q = np.zeros((1, 2, 8), np.float32)
+    model = make_model([oh.make_node("GroupQueryAttention", ["q", "q", "q", "", "", "len", "total"], ["y"], name="gqa", domain="com.microsoft",
+                                     num_heads=1, kv_num_heads=1, softcap=30.0)],
+                       [("q", list(q.shape))], ["y"],
+                       [nh.from_array(np.array([1], np.int32), "len"), nh.from_array(np.array(2, np.int32), "total")], domains=["com.microsoft"])
+    try:
+        convert_checked(model)
+    except ONNXConversionError as e:
+        assert "softcap=30.0" in str(e), e
+    else:
+        raise AssertionError("expected ONNXConversionError")
+    print("[ok] an attribute that isn't converted is refused")
+
+
 def test_aoti_end_to_end():
     # Reshape, Slice, ReduceMean, Unsqueeze: all need constant-folding to export.
     shape_c = nh.from_array(np.array([2, 12], np.int64), "shape")
@@ -240,4 +328,8 @@ if __name__ == "__main__":
     test_matmul_with_constants()
     test_split_and_tile_export()
     test_data_dependent_warning()
+    test_rms_norms_of_onnxruntime()
+    test_rotary_embedding_of_onnxruntime()
+    test_group_query_attention_of_onnxruntime()
+    test_group_query_attention_refuses_what_it_does_not_do()
     test_aoti_end_to_end()

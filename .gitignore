@@ -17,8 +17,8 @@ kotlin/libaoti_ffi*
 kotlin/aoti-demo.jar
 kotlin/target/
 kotlin/.gradle/
-# Rust build output
-onnx_aoti/rust/target/
+# C++ build output
+onnx_aoti/cpp/build/
 # OS files
 .DS_Store
 *.pt
@@ -30,7 +30,6 @@ onnx_aoti/rust/target/
 *.so
 *.dll
 .venv/
-rust/target/
 kotlin/build/
 kotlin/src/main/resources/native/
 tests/artifacts/

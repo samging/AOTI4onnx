@@ -20,7 +20,7 @@ import kotlin.concurrent.write
 class AotiException(message: String) : RuntimeException(message)
 
 /**
- * Binding to the Rust `aoti_ffi` library, using the Java Foreign Function & Memory API.
+ * Binding to `aoti_ffi`, the C++ library on LibTorch (`cpp/`), using the Java Foreign Function & Memory API.
  */
 class AotiLibrary(libPath: Path) {
     private val linker = Linker.nativeLinker()
