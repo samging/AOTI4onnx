@@ -18,7 +18,7 @@
 <h1>onnx_aoti</h1>
 <p>
   onnx_aoti turns an ONNX model into an AOTInductor package (<code>.pt2</code>) and runs it
-  natively. Python compiles the model once. After that, Rust and Kotlin load the package through
+  natively. Python compiles the model once. After that, C++ and Kotlin load the package through
   libtorch's AOTInductor runtime, with no Python involved. Kotlin callers can pass an
   <code>.onnx</code> file directly; the compiled package is cached by content hash.
 </p>
@@ -31,7 +31,7 @@
   <li><a href="#compile">1. Compile ONNX to .pt2</a></li>
   <li><a href="#python-run">2. Run a .pt2 from Python</a></li>
   <li><a href="#ops">3. Operator coverage and checked conversion</a></li>
-  <li><a href="#rust">4. Rust library</a></li>
+  <li><a href="#cpp">4. C++ library</a></li>
   <li><a href="#kotlin">5. Kotlin/JVM API</a></li>
   <li><a href="#kotlin-examples">6. Kotlin examples</a></li>
   <li><a href="#cache">7. The .pt2 cache</a></li>
@@ -43,7 +43,7 @@
 
 <h2 id="pipeline">How it works</h2>
 <pre>
-model.onnx ──(Python, once)──▶ model.pt2 ──(Rust, libtorch C ABI)──▶ inference
+model.onnx ──(Python, once)──▶ model.pt2 ──(LibTorch C++ API)──▶ inference
                                    ▲
                  SHA-256 cache key keeps the compiled file for each
                  ONNX file + input shape + dtype + compiler sources
@@ -51,8 +51,8 @@ model.onnx ──(Python, once)──▶ model.pt2 ──(Rust, libtorch C ABI)�
 <ul>
   <li><strong>Python</strong> (<code>onnx_aoti.py</code>): ONNX to PyTorch, <code>torch.export</code>, and
       <code>aoti_compile_and_package</code>. Adds <code>model_meta.json</code> with the input and output shapes.</li>
-  <li><strong>Rust</strong> (<code>rust/</code>): reads the <code>.pt2</code> zip, extracts the compiled
-      <code>.so</code>, and calls the AOTInductor container API. Exposed as a C ABI (<code>cdylib</code>).</li>
+  <li><strong>C++</strong> (<code>cpp/</code>): opens and runs the <code>.pt2</code> with LibTorch's
+      <code>torch::inductor::AOTIModelPackageLoader</code>. Exposed as a C ABI, <code>libaoti_ffi</code>.</li>
   <li><strong>Kotlin</strong> (<code>kotlin/</code>): calls the C ABI through the Foreign Function &amp; Memory
       API (JDK 22+). Provides tensors, sessions, and the cache.</li>
 </ul>
@@ -62,15 +62,15 @@ model.onnx ──(Python, once)──▶ model.pt2 ──(Rust, libtorch C ABI)�
 onnx_aoti/
 ├── onnx_aoti.py            compile_onnx_to_pt2(), AOTIModule, CLI
 ├── onnx_op_handler.py      checked ONNX to PyTorch conversion with op fallbacks
-├── build.sh                builds Rust, bundles the native library, builds the Kotlin jar
+├── build.sh                builds the C++ library, bundles it, builds the Kotlin jar
 ├── documentation.html      this file
 ├── model/                  ONNX and model files
 ├── tests/                  Python tests, generated artifacts
-├── rust/
+├── cpp/
+│   ├── CMakeLists.txt
 │   ├── include/aoti_ffi.h  C ABI header
-│   ├── src/lib.rs          AotiModel, OutputView (Rust API)
-│   ├── src/ffi.rs          extern "C" functions
-│   └── examples/infer.rs
+│   ├── src/aoti_ffi.cpp    the library
+│   └── examples/infer.cpp
 └── kotlin/
     ├── aoti-demo.jar       built by build.sh (contains the native library)
     └── src/main/
@@ -82,15 +82,15 @@ onnx_aoti/
 <h2 id="requirements">Requirements</h2>
 <table>
   <tr><th>Component</th><th>Version used</th></tr>
-  <tr><td>Python</td><td>3.14, the repo venv in <code>env/</code></td></tr>
-  <tr><td>PyTorch</td><td>2.15 (includes libtorch and the AOTInductor headers)</td></tr>
-  <tr><td>Rust</td><td>stable, cargo 1.92</td></tr>
+  <tr><td>Python</td><td>3.12, the environment in <code>.venv/</code> (<code>downloadNCONV_A.sh</code>)</td></tr>
+  <tr><td>PyTorch</td><td>2.11.0 (includes libtorch and the AOTInductor headers)</td></tr>
+  <tr><td>C++</td><td>a C++17 compiler and CMake 3.18 or newer</td></tr>
   <tr><td>JDK</td><td>22 or newer (FFM API). Tested with JDK 27.</td></tr>
   <tr><td>Kotlin</td><td>kotlinc 2.3</td></tr>
 </table>
 <p>
-  <code>LIBTORCH</code> must point to the PyTorch install that contains <code>lib/</code> and <code>include/</code>.
-  In this repo that is <code>/Users/samuel/GitHubRepository/onnx2pt/env/lib/python3.14/site-packages/torch</code>.
+  The library links the libtorch of <code>.venv</code>, the one that compiles the packages. <code>LIBTORCH</code> names
+  another PyTorch install or libtorch, the folder that contains <code>lib/</code>, <code>include/</code> and <code>share/cmake/</code>.
 </p>
 
 <h2 id="compile">1. Compile ONNX to .pt2</h2>
@@ -170,7 +170,7 @@ compile_onnx_to_pt2(
 <p>
   The function converts the model with <code>convert_checked</code>, exports it with <code>torch.export</code>,
   and compiles it with <code>aoti_compile_and_package</code>. It then appends <code>model_meta.json</code>
-  to the zip. The Rust and Kotlin loaders read that file, so they need no shape arguments.
+  to the zip. The Kotlin loader reads that file, so they need no shape arguments.
 </p>
 
 <h2 id="python-run">2. Run a .pt2 from Python</h2>
@@ -214,26 +214,29 @@ register_converter("MyOp", my_converter)
   Ops whose output shape depends on runtime values still fail under AOTInductor.
 </p>
 
-<h2 id="rust">4. Rust library</h2>
+<h2 id="cpp">4. C++ library</h2>
 <p>
-  The crate in <code>rust/</code> builds <code>libaoti_ffi.dylib</code> (macOS) or <code>libaoti_ffi.so</code>
-  (Linux) for the C ABI, plus an <code>rlib</code> for Rust callers.
+  <code>cpp/</code> builds <code>libaoti_ffi.dylib</code> (macOS) or <code>libaoti_ffi.so</code> (Linux) with CMake
+  (<code>find_package(Torch)</code>). It runs a package on the LibTorch C++ API and exports only the C functions below.
 </p>
 <pre>
-use aoti_ffi::AotiModel;
+#include "aoti_ffi.h"
 
-let model = AotiModel::load("model/model_compiled.pt2", 1)?;  // 1 = concurrent instances
-let outputs = model.run(&input, &[1, 3, 224, 224])?;          // Vec&lt;Tensor&gt;, copies
-model.run_into(&input, &shape, &mut out_buf)?;               // writes into your buffer
-let view = model.run_view(&input, &shape)?;                  // borrows libtorch memory
+AotiModel* model = aoti_load("model/model_compiled.pt2", 1);          // 1 = concurrent instances
+int64_t shape[] = {1, 3, 224, 224};
+aoti_run_into(model, input, input_len, shape, 4, out, out_len);       // writes into your buffer
+AotiOutput view;
+aoti_run_view(model, input, input_len, shape, 4, &amp;view);              // LibTorch's memory, no copy
+aoti_result_free(view.raw_handle);
+aoti_free(model);
 </pre>
-<p>Run the Rust example:</p>
+<p>Build it and run the example:</p>
 <pre>
-cd onnx_aoti/rust
-LIBTORCH=/path/to/torch cargo run --release --example infer -- ../tests/artifacts/small_net.pt2
+onnx_aoti/build.sh
+onnx_aoti/cpp/build/infer onnx_aoti/tests/artifacts/small_net.pt2
 </pre>
 
-<h3>C ABI (<code>rust/include/aoti_ffi.h</code>)</h3>
+<h3>C ABI (<code>cpp/include/aoti_ffi.h</code>)</h3>
 <table>
   <tr><th>Function</th><th>Purpose</th></tr>
   <tr><td><code>aoti_load(path, num_runners)</code></td><td>Load a package. Returns NULL on error.</td></tr>
@@ -456,11 +459,11 @@ try {
 
 <h2 id="build">8. Build everything</h2>
 <pre>
-cd onnx_aoti
-LIBTORCH=/Users/samuel/GitHubRepository/onnx2pt/env/lib/python3.14/site-packages/torch ./build.sh
+onnx_aoti/build.sh                              # on the libtorch of .venv
+LIBTORCH=/path/to/libtorch onnx_aoti/build.sh   # on another
 </pre>
 <p>
-  <code>build.sh</code> builds the Rust library in release mode, copies it to
+  <code>build.sh</code> builds the C++ library in release mode, copies it to
   <code>kotlin/src/main/resources/native/&lt;os&gt;-&lt;arch&gt;/</code>, compiles the Kotlin sources, and
   packages <code>kotlin/aoti-demo.jar</code> with the library inside.
 </p>
@@ -486,7 +489,8 @@ java --enable-native-access=ALL-UNNAMED -cp kotlin/aoti-demo.jar CacheCheckKt mo
   <tr><td><code>env/bin/python onnx_aoti/tests/test_onnx_aoti.py</code></td><td>Compile a small CNN and run it through AOTInductor. Compare with PyTorch.</td></tr>
   <tr><td><code>env/bin/python onnx_aoti/tests/test_op_coverage.py</code></td><td>87 ONNX ops: convert, run, export, compare with onnxruntime.</td></tr>
   <tr><td><code>env/bin/python onnx_aoti/tests/test_op_handler.py</code></td><td>Error reporting, custom domains, registered converters, end-to-end AOTI.</td></tr>
-  <tr><td><code>cargo run --release --example infer -- tests/artifacts/small_net.pt2</code></td><td>Rust API on the test model.</td></tr>
+  <tr><td><code>.venv/bin/python -m pytest onnx_aoti/tests/test_aoti_ffi.py</code></td><td>The C++ library through its C ABI: answers against PyTorch, threads, lifetime, wrong arguments and outputs.</td></tr>
+  <tr><td><code>cpp/build/infer tests/artifacts/small_net.pt2</code></td><td>The C++ library on the test model.</td></tr>
   <tr><td><code>java -cp kotlin/aoti-demo.jar MainKt tests/artifacts/small_net.onnx</code></td><td>Cache load, predict, and hot loop.</td></tr>
   <tr><td><code>java -cp kotlin/aoti-demo.jar CacheCheckKt tests/artifacts/small_net.onnx</code></td><td>Four concurrent cold loads compile once. Warm load skips Python. Edited files get a new key. Broken ONNX reports the error.</td></tr>
   <tr><td><code>java -cp kotlin/aoti-demo.jar CacheCheckKt model/model_fp16_clean.onnx --hash-only</code></td><td>Hashes the 145 MB model once, then reports the index-hit cost. Note: it also runs the four-thread cold/warm checks first, so expect the compile to run too unless the cache is warm.</td></tr>
@@ -499,17 +503,18 @@ java --enable-native-access=ALL-UNNAMED -cp kotlin/aoti-demo.jar CacheCheckKt mo
   <tr><td><code>native library not bundled</code></td><td>Run <code>build.sh</code>, or set <code>-Daoti.ffi.lib=/path/to/libaoti_ffi.dylib</code>.</td></tr>
   <tr><td><code>could not start Python</code></td><td>Set <code>AOTI_PYTHON</code> to the venv Python.</td></tr>
   <tr><td><code>Compiler script not found</code></td><td>Set <code>AOTI_COMPILER_SCRIPT</code> to <code>onnx_aoti.py</code>.</td></tr>
-  <tr><td><code>missing symbol aoti_torch_*</code></td><td>libtorch is not loaded. Check <code>LIBTORCH</code> at build time and that the library has the rpath.</td></tr>
+  <tr><td><code>Library not loaded: libtorch</code></td><td>The PyTorch the library was built against has moved. Run <code>build.sh</code> again.</td></tr>
   <tr><td>Stale results after editing the compiler</td><td>Not expected: the compiler sources are part of the key. Clear the cache directory after upgrading PyTorch, since the PyTorch version is not in the key.</td></tr>
   <tr><td>Shape error from <code>predict</code> or <code>runInto</code></td><td>The tensor shape must equal <code>model.inputShape</code>. Check the compile-time shape.</td></tr>
 </table>
 
 <h2 id="limits">Limitations</h2>
 <ul>
-  <li>Only single-output models are supported in Rust and Kotlin.</li>
+  <li>Only single-output models are supported in C++ and Kotlin.</li>
   <li>Compiled packages are static-shape. Dynamic dimensions default to 1 unless you pass a shape.</li>
-  <li>The Rust library depends on libtorch's internal C ABI (<code>AOTInductorModelContainer*</code>,
-      <code>aoti_torch_*</code>). Recheck it after each PyTorch upgrade.</li>
+  <li>A package runs on the PyTorch version that compiled it. Build the library again after each PyTorch upgrade.</li>
+  <li>LibTorch 2.11 fails or crashes when several threads load a process's first packages at once, so
+      <code>aoti_load</code> loads them one at a time.</li>
   <li>The PyTorch and onnxslim versions are not part of the cache key. Clear the cache directory after upgrading either.</li>
   <li>A compiled package is specialized to its input shape. Changing height or width needs a new compile, which is a
       separate cache entry.</li>
@@ -523,7 +528,6 @@ java --enable-native-access=ALL-UNNAMED -cp kotlin/aoti-demo.jar CacheCheckKt mo
   <li>Ops that produce output shapes from runtime values (<code>NonZero</code>, <code>Unique</code>,
       <code>NonMaxSuppression</code>, <code>Loop</code>, <code>If</code>) are not supported.</li>
   <li><code>float16</code> and <code>bfloat16</code> compilation are not tested.</li>
-  <li>Error paths for wrong buffer sizes, non-float32 outputs, and multi-output models are not tested.</li>
 </ul>
 
 </body>
