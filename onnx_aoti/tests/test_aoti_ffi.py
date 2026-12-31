@@ -4,12 +4,16 @@ Build the library first (onnx_aoti/build.sh); without it these tests are skipped
 """
 import ctypes as C
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from onnx_aoti import compiling_for_this_python  # noqa: E402
 
 BUILD = Path(__file__).resolve().parent.parent / "cpp" / "build"
 LIBRARY = next((p for p in (Path(os.environ.get("AOTI_FFI_LIB", "")), BUILD / "libaoti_ffi.dylib", BUILD / "libaoti_ffi.so")
@@ -76,7 +80,7 @@ def package(tmp_path_factory):
             torch.manual_seed(0)
             net = module().eval()
             path = str(folder / f"{module.__name__}.pt2")
-            with torch.no_grad():
+            with torch.no_grad(), compiling_for_this_python():
                 torch._inductor.aoti_compile_and_package(torch.export.export(net, (X,)), package_path=path)
                 made[module] = path.encode(), net(X)
         return made[module]

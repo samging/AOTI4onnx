@@ -1,6 +1,9 @@
 # onnx_aoti.py
 import json
+import os
+import platform
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -124,6 +127,26 @@ def load_onnx_as_torch(
     return torch_model, onnx_model
 
 
+@contextmanager
+def compiling_for_this_python():
+    """On a Mac, have clang compile for the architecture of this Python and its libtorch.
+
+    AOTInductor names none to clang, which then follows the shell it was started from: in a terminal
+    under Rosetta an arm64 Python gets an x86_64 library that it can't load. CCC_OVERRIDE_OPTIONS is
+    clang's own way to add arguments ("+"); the "#" keeps it from printing them.
+    """
+    name = "CCC_OVERRIDE_OPTIONS"
+    before = os.environ.get(name)
+    if platform.system() != "Darwin" or before is not None:
+        yield
+        return
+    os.environ[name] = f"# +-arch +{platform.machine()}"
+    try:
+        yield
+    finally:
+        del os.environ[name]
+
+
 def compile_onnx_to_pt2(
     onnx_path: str | Path,
     output_pt2_path: str | Path,
@@ -145,10 +168,11 @@ def compile_onnx_to_pt2(
         exported = torch.export.export(torch_model, example_inputs)
         if program_path is not None:
             torch.export.save(exported, str(program_path))
-        torch._inductor.aoti_compile_and_package(
-            exported,
-            package_path=str(output_pt2_path),
-        )
+        with compiling_for_this_python():
+            torch._inductor.aoti_compile_and_package(
+                exported,
+                package_path=str(output_pt2_path),
+            )
         output = torch_model(*example_inputs)
 
     if not isinstance(output, torch.Tensor):

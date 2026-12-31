@@ -1,3 +1,5 @@
+import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,5 +66,19 @@ def main():
     print("[ok] AOTI output matches PyTorch reference")
 
 
+def from_an_intel_shell():
+    """The same once more, started as a terminal under Rosetta starts it: clang then prefers x86_64."""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return
+    rosetta = ["/usr/bin/arch", "-x86_64", "/bin/sh", "-c"]
+    if subprocess.run([*rosetta, "true"], capture_output=True).returncode != 0:
+        print("[skip] no Rosetta on this Mac")
+        return
+    subprocess.run([*rosetta, '"$0" "$1" --once', sys.executable, __file__], check=True)
+    print("[ok] the same from an Intel shell")
+
+
 if __name__ == "__main__":
     main()
+    if "--once" not in sys.argv:
+        from_an_intel_shell()
